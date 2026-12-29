@@ -18,7 +18,19 @@
       and prunes dead tokens (UNREGISTERED etc.) from the token doc.
 
    Logs contain counts and queue ids only — never tokens, never the
-   service-account key, never notification bodies. */
+   service-account key, never notification bodies.
+
+   v60 chat records + cleanup (same free sender, no extra server):
+   6. Daily: scan users/{uid}/messages, delete Malle chat messages
+      older than 7 days, and write chatStats/{uid} METADATA ONLY
+      (count, estimated bytes, oldest/newest dates) so the super-admin
+      dashboard can show chat sizes without ever reading chat words.
+   7. Owner cleanup requests (chatCleanupRequests, created from the
+      super-admin dashboard) are processed each run: refresh sizes,
+      delete chats older than 3/7 days, or delete all chats for one
+      user. Reminders, schedules, support/recommendations and
+      announcements live in other collections and are never touched.
+   Chat text is never logged or written anywhere by this script. */
 'use strict';
 const crypto = require('crypto');
 
@@ -27,6 +39,8 @@ const BATCH = 100;
 const MAX_ATTEMPTS = 3;
 const NO_TOKEN_EXPIRE_MS = 7 * 24 * 3600 * 1000; // queue waits a week for a device to register
 const STALE_SENDING_MS = 15 * 60 * 1000;         // crashed run: reclaim after 15 min
+const CHAT_RETENTION_DAYS = 7;              // Malle chats auto-delete after 7 days
+const CHAT_AUTO_INTERVAL_MS = 24 * 3600 * 1000; // full scan at most daily (quota-light)
 const SCOPES = 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/firebase.messaging';
 
 /* ---------- pure helpers (unit-tested) ---------- */
@@ -161,6 +175,37 @@ function isEligible(item, nowMs) {
   return false;
 }
 
+/* ---------- v60 chat cleanup pure helpers (unit-tested) ---------- */
+function chatCutoffIso(nowMs, days) {
+  const d = [3, 7].includes(Number(days)) ? Number(days) : CHAT_RETENTION_DAYS;
+  return new Date(nowMs - d * 86400000).toISOString();
+}
+function isChatOld(at, cutoffIso) {
+  return typeof at === 'string' && at.length >= 10 && at < cutoffIso;
+}
+/* Estimated stored size: client-written bytes field when present,
+   otherwise JSON length + Firestore overhead. Never returns text. */
+function estimateChatBytes(doc) {
+  if (doc && typeof doc.bytes === 'number' && doc.bytes > 0) return Math.round(doc.bytes);
+  try { return Buffer.byteLength(JSON.stringify(doc || {}), 'utf8') + 120; } catch (e) { return 500; }
+}
+function summarizeChats(docs) {
+  let bytes = 0, oldestAt = '', newestAt = '';
+  for (const d of docs || []) {
+    bytes += estimateChatBytes(d);
+    const at = typeof d.at === 'string' ? d.at : '';
+    if (at && (!oldestAt || at < oldestAt)) oldestAt = at;
+    if (at && at > newestAt) newestAt = at;
+  }
+  return { count: (docs || []).length, bytes, oldestAt, newestAt };
+}
+function isValidCleanupRequest(r) {
+  return !!r && ['refresh-stats', 'delete-old', 'delete-all-user'].includes(r.type)
+    && typeof r.uid === 'string' && r.uid.length <= 128
+    && [0, 3, 7].includes(Number(r.days))
+    && (r.type !== 'delete-all-user' || r.uid.length > 0);
+}
+
 /* ---------- network ---------- */
 async function httpJson(url, opts) {
   const res = await fetch(url, opts);
@@ -222,6 +267,52 @@ function makeFirestore(sa, token) {
       if (preconditionUpdateTime) url += '&currentDocument.updateTime=' + encodeURIComponent(preconditionUpdateTime);
       const r = await httpJson(url, { method: 'PATCH', headers, body: JSON.stringify({ fields: encodeFields(fields) }) });
       return r;
+    },
+    docName(path) {
+      return 'projects/' + sa.projectId + '/databases/(default)/documents/' + path;
+    },
+    async listDocs(path) {
+      const out = []; let pageToken = '';
+      for (let page = 0; page < 20; page++) {
+        const url = base + '/' + path + '?pageSize=300' + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+        const r = await httpJson(url, { headers });
+        if (r.status === 404) return out;
+        if (!r.ok) throw new Error('Firestore list failed (HTTP ' + r.status + ') for ' + path.split('/')[0]);
+        for (const d of (r.json.documents || [])) {
+          out.push({ id: d.name.split('/').pop(), ...decodeFields(d.fields) });
+        }
+        pageToken = r.json.nextPageToken || '';
+        if (!pageToken) break;
+      }
+      return out;
+    },
+    async queryPending(collectionId) {
+      const r = await httpJson(base + ':runQuery', {
+        method: 'POST', headers,
+        body: JSON.stringify({ structuredQuery: {
+          from: [{ collectionId }],
+          where: { fieldFilter: { field: { fieldPath: 'status' }, op: 'EQUAL', value: { stringValue: 'pending' } } },
+          limit: 20
+        } })
+      });
+      if (!r.ok) throw new Error('Firestore request query failed (HTTP ' + r.status + ')');
+      return (Array.isArray(r.json) ? r.json : [])
+        .filter(x => x && x.document)
+        .map(x => ({ id: x.document.name.split('/').pop(), updateTime: x.document.updateTime, ...decodeFields(x.document.fields) }));
+    },
+    /* Batch delete by full document path, chunked under the 500 limit. */
+    async deleteDocs(paths) {
+      let deleted = 0;
+      for (let i = 0; i < paths.length; i += 400) {
+        const chunk = paths.slice(i, i + 400);
+        const r = await httpJson(base + ':commit', {
+          method: 'POST', headers,
+          body: JSON.stringify({ writes: chunk.map(path => ({ delete: this.docName(path) })) })
+        });
+        if (!r.ok) throw new Error('Firestore batch delete failed (HTTP ' + r.status + ')');
+        deleted += chunk.length;
+      }
+      return deleted;
     }
   };
 }
@@ -248,6 +339,100 @@ async function pruneTokens(fs, uid, dead) {
   });
 }
 
+/* ---------- v60 chat records + cleanup (server-side, metadata only) ---------- */
+/* Scan one customer's Malle chats, optionally deleting old/all of them,
+   then write chatStats/{uid} metadata. Chat text never leaves this
+   function: only count/bytes/dates are returned and stored. */
+async function scanUserChats(fs, user, opts) {
+  opts = opts || {};
+  const uid = user.id || user.uid;
+  const docs = await fs.listDocs('users/' + encodeURIComponent(uid) + '/messages');
+  let deleted = 0;
+  let kept = docs;
+  if (opts.deleteAll || opts.cutoffIso) {
+    const doomed = docs.filter(d => opts.deleteAll || isChatOld(d.at, opts.cutoffIso));
+    if (doomed.length) {
+      deleted = await fs.deleteDocs(doomed.map(d => 'users/' + uid + '/messages/' + d.id));
+      const gone = new Set(doomed.map(d => d.id));
+      kept = docs.filter(d => !gone.has(d.id));
+    }
+  }
+  const s = summarizeChats(kept);
+  await fs.patchDoc('chatStats/' + encodeURIComponent(uid), {
+    name: user.name || '', email: user.email || '',
+    count: s.count, bytes: s.bytes, oldestAt: s.oldestAt, newestAt: s.newestAt,
+    retentionDays: CHAT_RETENTION_DAYS, updatedAt: new Date().toISOString()
+  });
+  return { uid, ...s, deleted };
+}
+async function scanAllChats(fs, opts) {
+  const users = await fs.listDocs('users');
+  let scanned = 0, deleted = 0, count = 0, bytes = 0;
+  for (const u of users) {
+    const r = await scanUserChats(fs, u, opts);
+    scanned++; deleted += r.deleted; count += r.count; bytes += r.bytes;
+  }
+  return { scanned, deleted, count, bytes };
+}
+async function processChatCleanup(fs, now) {
+  const out = { requests: 0, auto: false, deleted: 0, scanned: 0 };
+  let scannedAll = false;
+  // Owner requests first (refresh / delete-old / delete-all-user).
+  let requests = [];
+  try { requests = await fs.queryPending('chatCleanupRequests'); } catch (e) { console.error('chat cleanup request query: ' + e.message); }
+  for (const req of requests) {
+    const path = 'chatCleanupRequests/' + encodeURIComponent(req.id);
+    if (!isValidCleanupRequest(req)) {
+      await fs.patchDoc(path, { status: 'failed', lastError: 'invalid-request', processedAt: new Date().toISOString() });
+      continue;
+    }
+    const claim = await fs.patchDoc(path, { status: 'processing', claimedAt: new Date().toISOString() }, req.updateTime);
+    if (!claim.ok) continue; // another run claimed it
+    try {
+      let result;
+      if (req.type === 'delete-all-user') {
+        const profile = await fs.getDoc('users/' + encodeURIComponent(req.uid)).catch(() => null);
+        result = await scanUserChats(fs, { id: req.uid, ...(profile || {}) }, { deleteAll: true });
+        result = { scanned: 1, deleted: result.deleted, count: result.count, bytes: result.bytes };
+      } else if (req.uid) {
+        const profile = await fs.getDoc('users/' + encodeURIComponent(req.uid)).catch(() => null);
+        const r = await scanUserChats(fs, { id: req.uid, ...(profile || {}) },
+          req.type === 'delete-old' ? { cutoffIso: chatCutoffIso(now, req.days) } : {});
+        result = { scanned: 1, deleted: r.deleted, count: r.count, bytes: r.bytes };
+      } else {
+        result = await scanAllChats(fs,
+          req.type === 'delete-old' ? { cutoffIso: chatCutoffIso(now, req.days) } : {});
+        scannedAll = true;
+      }
+      await fs.patchDoc(path, { status: 'done', deleted: result.deleted, scanned: result.scanned,
+        remaining: result.count, bytes: result.bytes, processedAt: new Date().toISOString(), lastError: '' });
+      out.requests++; out.deleted += result.deleted; out.scanned += result.scanned;
+    } catch (e) {
+      console.error('chat cleanup request ' + req.id + ' error: ' + e.message);
+      try { await fs.patchDoc(path, { status: 'failed', lastError: 'sender-error', processedAt: new Date().toISOString() }); } catch (e2) {}
+    }
+  }
+  // Daily automatic cleanup + size refresh (quota-light: at most 1/day).
+  const cfg = await fs.getDoc('config/chatCleanup').catch(() => null);
+  const lastAuto = cfg && Date.parse(cfg.lastAutoAt || '');
+  const due = !lastAuto || isNaN(lastAuto) || (now - lastAuto) >= CHAT_AUTO_INTERVAL_MS;
+  if (due && !scannedAll) {
+    const r = await scanAllChats(fs, { cutoffIso: chatCutoffIso(now, CHAT_RETENTION_DAYS) });
+    out.auto = true; out.deleted += r.deleted; out.scanned += r.scanned;
+    await fs.patchDoc('config/chatCleanup', {
+      lastAutoAt: new Date(now).toISOString(), retentionDays: CHAT_RETENTION_DAYS,
+      lastDeleted: r.deleted, lastScanned: r.scanned, lastRemaining: r.count, lastBytes: r.bytes
+    });
+  } else if (scannedAll) {
+    await fs.patchDoc('config/chatCleanup', {
+      lastAutoAt: new Date(now).toISOString(), retentionDays: CHAT_RETENTION_DAYS,
+      lastDeleted: out.deleted, lastScanned: out.scanned
+    });
+  }
+  if (out.requests || out.auto) console.log('Malle chat cleanup done: ' + JSON.stringify(out));
+  return out;
+}
+
 async function main() {
   const sa = parseServiceAccount(process.env.FIREBASE_SERVICE_ACCOUNT);
   const token = await getAccessToken(sa);
@@ -262,7 +447,7 @@ async function main() {
                .sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')))
                .slice(0, BATCH);
   const summary = { queued: items.length, sent: 0, failed: 0, waitingNoToken: 0, pruned: 0, skippedClaim: 0 };
-  if (!items.length) { console.log('Malle push sender: queue empty, nothing to send.'); return summary; }
+  if (!items.length) console.log('Malle push sender: queue empty, nothing to send.');
 
   for (const item of items) {
     const path = 'pushQueue/' + encodeURIComponent(item.id);
@@ -326,11 +511,13 @@ async function main() {
     }
   }
   console.log('Malle push sender done: ' + JSON.stringify(summary));
+  try { summary.chatCleanup = await processChatCleanup(fs, now); }
+  catch (e) { console.error('Malle chat cleanup FAILED: ' + e.message); summary.chatCleanupError = e.message; }
   return summary;
 }
 
 if (require.main === module) {
   main().catch(e => { console.error('Malle push sender FAILED: ' + e.message); process.exit(1); });
 }
-module.exports = { parseServiceAccount, buildJwt, decodeFields, encodeFields, extractTokens,
+module.exports = { parseServiceAccount, buildJwt, decodeFields, encodeFields, extractTokens, CHAT_RETENTION_DAYS, chatCutoffIso, isChatOld, estimateChatBytes, summarizeChats, isValidCleanupRequest,
                    buildFcmMessage, classifyFcmError, isEligible, MAX_ATTEMPTS };
